@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+"""
+VERSIÓN PREMIUM - Sistema de Cambio de Divisas BS ↔ ARS
+Backend Flask con autenticación, base de datos y APIs
+Autor: Monica AI
+Versión: 2.0 (Premium)
+"""
+
+from flask import Flask, render_template, request, jsonify, send_file, session
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+from functools import wraps
+from datetime import datetime, timedelta
+import os
+import json
+from reportlab.lib.pagesizes import letter, A4
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, PageBreak
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import inch
+from reportlab.lib import colors
+import csv
+from io import StringIO, BytesIO
+
+# ===== CONFIGURACIÓN =====
+app = Flask(__name__)
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///cambio_divisas.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['SECRET_KEY'] = 'tu-clave-secreta-muy-segura-cambiar-en-produccion'
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=24)
+
+db = SQLAlchemy(app)
+
+# ===== MODELOS DE BASE DE DATOS =====
+
+class Usuario(db.Model):
+    """Modelo de usuario del sistema"""
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    email = db.Column(db.String(120), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    nombre = db.Column(db.String(120), nullable=False)
+    rol = db.Column(db.String(20), default='lector')  # 'operador' o 'lector'
+    activo = db.Column(db.Boolean, default=True)
+    fecha_creacion = db.Column(db.DateTime, default=datetime.utcnow)
+    ultimo_acceso = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    def set_password(self, password):
+        self.password_hash = generate_password_hash(password)
+    
+    def check_password(self, password):
+        return check_password_hash(self.password_hash, password)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'username': self.username,
+            'nombre': self.nombre,
+            'email': self.email,
+            'rol': self.rol,
+            'activo': self.activo
+        }
+
+
+class Cliente(db.Model):
+    """Modelo de cliente"""
+    id = db.Column(db.Integer, primary_key=True)
+    codigo = db.Column(db.String(50), unique=True, nullable=False)
+    nombre = db.Column(db.String(120), nullable=False)
+    contacto = db.Column(db.String(120))
+    moneda = db.Column(db.String(10), default='BS')
+    activo = db.Column(db.Boolean, default=True)
+    fecha_creacion = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'codigo': self.codigo,
+            'nombre': self.nombre,
+            'contacto': self.contacto,
+            'moneda': self.moneda,
+            'activo': self.activo
+        }
+
+
+class Cambista(db.Model):
+    """Modelo de cambista"""
+    id = db.Column(db.Integer, primary_key=True)
+    codigo = db.Column(db.String(50), unique=True, nullable=False)
+    nombre = db.Column(db.String(120), nullable=False)
+    contacto = db.Column(db.String(120))
+    limite_credito = db.Column(db.Float, default=500000)
+    activo = db.Column(db.Boolean, default=True)
+    fecha_creacion = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'codigo': self.codigo,
+            'nombre': self.nombre,
+            'contacto': self.contacto,
+            'limite_credito': self.limite_credito,
+            'activo': self.activo
+        }
+
+
+class OperacionCliente(db.Model):
+    """Modelo de operación con cliente"""
+    id = db.Column(db.Integer, primary_key=True)
+    cliente_id = db.Column(db.Integer, db.ForeignKey('cliente.id'), nullable=False)
+    usuario_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False)
+    fecha = db.Column(db.DateTime, default=datetime.utcnow)
+    bs_entregados = db.Column(db.Float, nullable=False)
+    tc_comprador = db.Column(db.Float, nullable=False)
+    ars_calculados = db.Column(db.Float, nullable=False)
+    estado = db.Column(db.String(20), default='Completado')
+    observaciones = db.Column(db.Text)
+    
+    cliente = db.relationship('Cliente', backref='operaciones_cliente')
+    usuario = db.relationship('Usuario', backref='operaciones_cliente')
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'cliente': self.cliente.to_dict(),
+            'usuario': self.usuario.to_dict(),
+            'fecha': self.fecha.isoformat(),
+            'bs_entregados': self.bs_entregados,
+            'tc_comprador': self.tc_comprador,
+            'ars_calculados': self.ars_calculados,
+            'estado': self.estado,
+            'observaciones': self.observaciones
+        }
+
+
+class OperacionCambista(db.Model):
+    """Modelo de operación con cambista"""
+    id = db.Column(db.Integer, primary_key=True)
+    cambista_id = db.Column(db.Integer, db.ForeignKey('cambista.id'), nullable=False)
+    usuario_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False)
+    fecha = db.Column(db.DateTime, default=datetime.utcnow)
+    bs_entregados = db.Column(db.Float, nullable=False)
+    tc_vendedor = db.Column(db.Float, nullable=False)
+    ars_recibidos = db.Column(db.Float, nullable=False)
+    estado = db.Column(db.String(20), default='Completado')
+    observaciones = db.Column(db.Text)
+    
+    cambista = db.relationship('Cambista', backref='operaciones_cambista')
+    usuario = db.relationship('Usuario', backref='operaciones_cambista')
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'cambista': self.cambista.to_dict(),
+            'usuario': self.usuario.to_dict(),
+            'fecha': self.fecha.isoformat(),
+            'bs_entregados': self.bs_entregados,
+            'tc_vendedor': self.tc_vendedor,
+            'ars_recibidos': self.ars_recibidos,
+            'estado': self.estado,
+            'observaciones': self.observaciones
+        }
+
+
+class Auditoria(db.Model):
+    """Modelo de auditoría de cambios"""
+    id = db.Column(db.Integer, primary_key=True)
+    usuario_id = db.Column(db.Integer, db.ForeignKey('usuario.id'), nullable=False)
+    accion = db.Column(db.String(100), nullable=False)
+    tabla = db.Column(db.String(50), nullable=False)
+    registro_id = db.Column(db.Integer)
+    fecha = db.Column(db.DateTime, default=datetime.utcnow)
+    detalles = db.Column(db.Text)
+    
+    usuario = db.relationship('Usuario', backref='auditorias')
+
+
+# ===== DECORADORES =====
+
+def login_required(f):
+    """Decorador para requerir login"""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'usuario_id' not in session:
+            return jsonify({'error': 'No autorizado'}), 401
+        return f(*args, **kwargs)
+    return decorated_function
+
+
+def operador_required(f):
+    """Decorador para requerir rol de operador"""
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'usuario_id' not in session:
+            return jsonify({'error': 'No autorizado'}), 401
+        usuario = Usuario.query.get(session['usuario_id'])
+        if usuario.rol != 'operador':
+            return jsonify({'error': 'Permisos insuficientes'}), 403
+        return f(*args, **kwargs)
+    return decorated_function
+
+
+def registrar_auditoria(usuario_id, accion, tabla, registro_id=None, detalles=None):
+    """Registrar acción en auditoría"""
+    auditoria = Auditoria(
+        usuario_id=usuario_id,
+        accion=accion,
+        tabla=tabla,
+        registro_id=registro_id,
+        detalles=detalles
+    )
+    db.session.add(auditoria)
+    db.session.commit()
+
+
+# ===== AUTENTICACIÓN =====
+
+@app.route('/api/registro', methods=['POST'])
+def registro():
+    """Registro de nuevo usuario"""
+    data = request.get_json()
+    
+    if not data or not data.get('username') or not data.get('password'):
+        return jsonify({'error': 'Datos incompletos'}), 400
+    
+    if Usuario.query.filter_by(username=data['username']).first():
+        return jsonify({'error': 'Usuario ya existe'}), 400
+    
+    usuario = Usuario(
+        username=data['username'],
+        email=data.get('email', ''),
+        nombre=data.get('nombre', ''),
+        rol='lector'  # Por defecto lector
+    )
+    usuario.set_password(data['password'])
+    
+    db.session.add(usuario)
+    db.session.commit()
+    
+    registrar_auditoria(usuario.id, 'REGISTRO', 'usuario', usuario.id)
+    
+    return jsonify({'mensaje': 'Usuario creado exitosamente'}), 201
+
+
+@app.route('/api/login', methods=['POST'])
+def login():
+    """Login de usuario"""
+    data = request.get_json()
+    
+    if not data or not data.get('username') or not data.get('password'):
+        return jsonify({'error': 'Datos incompletos'}), 400
+    
+    usuario = Usuario.query.filter_by(username=data['username']).first()
+    
+    if not usuario or not usuario.check_password(data['password']):
+        return jsonify({'error': 'Credenciales inválidas'}), 401
+    
+    if not usuario.activo:
+        return jsonify({'error': 'Usuario desactivado'}), 403
+    
+    session['usuario_id'] = usuario.id
+    session.permanent = True
+    usuario.ultimo_acceso = datetime.utcnow()
+    db.session.commit()
+    
+    registrar_auditoria(usuario.id, 'LOGIN', 'usuario', usuario.id)
+    
+    return jsonify({
+        'mensaje': 'Login exitoso',
+        'usuario': usuario.to_dict()
+    }), 200
+
+
+@app.route('/api/logout', methods=['POST'])
+@login_required
+def logout():
+    """Logout de usuario"""
+    usuario_id = session['usuario_id']
+    registrar_auditoria(usuario_id, 'LOGOUT', 'usuario', usuario_id)
+    session.clear()
+    return jsonify({'mensaje': 'Logout exitoso'}), 200
+
+
+@app.route('/api/usuario/actual', methods=['GET'])
+@login_required
+def usuario_actual():
+    """Obtener datos del usuario actual"""
+    usuario = Usuario.query.get(session['usuario_id'])
+    return jsonify(usuario.to_dict()), 200
+
+
+# ===== CLIENTES =====
+
+@app.route('/api/clientes', methods=['GET'])
+@login_required
+def get_clientes():
+    """Obtener lista de clientes"""
+    clientes = Cliente.query.filter_by(activo=True).all()
+    return jsonify([c.to_dict() for c in clientes]), 200
+
+
+@app.route('/api/clientes', methods=['POST'])
+@operador_required
+def crear_cliente():
+    """Crear nuevo cliente"""
+    data = request.get_json()
+    usuario_id = session['usuario_id']
+    
+    if Cliente.query.filter_by(codigo=data['codigo']).first():
+        return jsonify({'error': 'Cliente ya existe'}), 400
+    
+    cliente = Cliente(
+        codigo=data['codigo'],
+        nombre=data['nombre'],
+        contacto=data.get('contacto', ''),
+        moneda=data.get('moneda', 'BS')
+    )
+    
+    db.session.add(cliente)
+    db.session.commit()
+    
+    registrar_auditoria(usuario_id, 'CREAR', 'cliente', cliente.id, 
+                       f"Cliente {cliente.nombre} creado")
+    
+    return jsonify(cliente.to_dict()), 201
+
+
+# ===== CAMBISTAS =====
+
+@app.route('/api/cambistas', methods=['GET'])
+@login_required
+def get_cambistas():
+    """Obtener lista de cambistas"""
+    cambistas = Cambista.query.filter_by(activo=True).all()
+    return jsonify([c.to_dict() for c in cambistas]), 200
+
+
+@app.route('/api/cambistas', methods=['POST'])
+@operador_required
+def crear_cambista():
+    """Crear nuevo cambista"""
+    data = request.get_json()
+    usuario_id = session['usuario_id']
+    
+    if Cambista.query.filter_by(codigo=data['codigo']).first():
+        return jsonify({'error': 'Cambista ya existe'}), 400
+    
+    cambista = Cambista(
+        codigo=data['codigo'],
+        nombre=data['nombre'],
+        contacto=data.get('contacto', ''),
+        limite_credito=data.get('limite_credito', 500000)
+    )
+    
+    db.session.add(cambista)
+    db.session.commit()
+    
+    registrar_auditoria(usuario_id, 'CREAR', 'cambista', cambista.id,
+                       f"Cambista {cambista.nombre} creado")
+    
+    return jsonify(cambista.to_dict()), 201
+
+
+# ===== OPERACIONES CLIENTES =====
+
+@app.route('/api/operaciones/clientes', methods=['GET'])
+@login_required
+def get_operaciones_clientes():
+    """Obtener operaciones con clientes"""
+    operaciones = OperacionCliente.query.order_by(OperacionCliente.fecha.desc()).all()
+    return jsonify([o.to_dict() for o in operaciones]), 200
+
+
+@app.route('/api/operaciones/clientes', methods=['POST'])
+@operador_required
+def crear_operacion_cliente():
+    """Crear operación con cliente"""
+    data = request.get_json()
+    usuario_id = session['usuario_id']
+    
+    # Validaciones
+    if data['bs_entregados'] <= 0 or data['tc_comprador'] <= 0:
+        return jsonify({'error': 'Valores deben ser positivos'}), 400
+    
+    if data['tc_comprador'] < 0.30 or data['tc_comprador'] > 0.50:
+        return jsonify({'error': 'TC debe estar entre 0.30 y 0.50'}), 400
+    
+    cliente = Cliente.query.get(data['cliente_id'])
+    if not cliente or not cliente.activo:
+        return jsonify({'error': 'Cliente inválido'}), 400
+    
+    # Calcular ARS
+    ars_calculados = data['bs_entregados'] * data['tc_comprador']
+    
+    operacion = OperacionCliente(
+        cliente_id=data['cliente_id'],
+        usuario_id=usuario_id,
+        bs_entregados=data['bs_entregados'],
+        tc_comprador=data['tc_comprador'],
+        ars_calculados=ars_calculados,
+        observaciones=data.get('observaciones', '')
+    )
+    
+    db.session.add(operacion)
+    db.session.commit()
+    
+    registrar_auditoria(usuario_id, 'CREAR', 'operacion_cliente', operacion.id,
+                       f"Operación: {data['bs_entregados']} BS → {ars_calculados:.2f} ARS")
+    
+    return jsonify(operacion.to_dict()), 201
+
+
+# ===== OPERACIONES CAMBISTAS =====
+
+@app.route('/api/operaciones/cambistas', methods=['GET'])
+@login_required
+def get_operaciones_cambistas():
+    """Obtener operaciones con cambistas"""
+    operaciones = OperacionCambista.query.order_by(OperacionCambista.fecha.desc()).all()
+    return jsonify([o.to_dict() for o in operaciones]), 200
+
+
+@app.route('/api/operaciones/cambistas', methods=['POST'])
+@operador_required
+def crear_operacion_cambista():
+    """Crear operación con cambista"""
+    data = request.get_json()
+    usuario_id = session['usuario_id']
+    
+    # Validaciones
+    if data['ars_recibidos'] <= 0 or data['tc_vendedor'] <= 0:
+        return jsonify({'error': 'Valores deben ser positivos'}), 400
+    
+    if data['tc_vendedor'] < 0.30 or data['tc_vendedor'] > 0.50:
+        return jsonify({'error': 'TC debe estar entre 0.30 y 0.50'}), 400
+    
+    cambista = Cambista.query.get(data['cambista_id'])
+    if not cambista or not cambista.activo:
+        return jsonify({'error': 'Cambista inválido'}), 400
+    
+    # Calcular BS necesarios
+    bs_entregados = data['ars_recibidos'] / data['tc_vendedor']
+    
+    # Validar saldo disponible
+    total_bs_entregado = db.session.query(db.func.sum(OperacionCambista.bs_entregados)).scalar() or 0
+    total_bs_recibido = db.session.query(db.func.sum(OperacionCliente.bs_entregados)).scalar() or 0
+    saldo_actual = (50000 + total_bs_recibido) - total_bs_entregado  # Saldo inicial 50000
+    
+    if bs_entregados > saldo_actual:
+        return jsonify({'error': f'Saldo insuficiente. Disponible: {saldo_actual:.2f} BS'}), 400
+    
+    # Validar límite de crédito
+    deuda_actual = db.session.query(db.func.sum(OperacionCambista.ars_recibidos)).filter_by(
+        cambista_id=cambista.id).scalar() or 0
+    deuda_nueva = deuda_actual + data['ars_recibidos']
+    
+    if deuda_nueva > cambista.limite_credito:
+        return jsonify({'error': f'Excede límite de crédito. Deuda actual: {deuda_actual:.2f} ARS'}), 400
+    
+    operacion = OperacionCambista(
+        cambista_id=data['cambista_id'],
+        usuario_id=usuario_id,
+        bs_entregados=bs_entregados,
+        tc_vendedor=data['tc_vendedor'],
+        ars_recibidos=data['ars_recibidos'],
+        observaciones=data.get('observaciones', '')
+    )
+    
+    db.session.add(operacion)
+    db.session.commit()
+    
+    registrar_auditoria(usuario_id, 'CREAR', 'operacion_cambista', operacion.id,
+                       f"Operación: {bs_entregados:.2f} BS → {data['ars_recibidos']} ARS")
+    
+    return jsonify(operacion.to_dict()), 201
+
+
+# ===== ESTADÍSTICAS =====
+
+@app.route('/api/estadisticas', methods=['GET'])
+@login_required
+def get_estadisticas():
+    """Obtener estadísticas consolidadas"""
+    # Saldo
+    total_bs_recibido = db.session.query(db.func.sum(OperacionCliente.bs_entregados)).scalar() or 0
+    total_bs_entregado = db.session.query(db.func.sum(OperacionCambista.bs_entregados)).scalar() or 0
+    saldo_bs = 50000 + total_bs_recibido - total_bs_entregado
+    
+    # Deuda
+    total_ars_deuda = db.session.query(db.func.sum(OperacionCambista.ars_recibidos)).scalar() or 0
+    
+    # TC Promedio
+    tc_promedio = 0
+    if total_bs_entregado > 0 and total_ars_deuda > 0:
+        tc_promedio = total_ars_deuda / total_bs_entregado
+    
+    # Deuda en BS equivalente
+    deuda_bs_equiv = 0
+    if tc_promedio > 0:
+        deuda_bs_equiv = total_ars_deuda / tc_promedio
+    
+    # Ratio liquidez
+    ratio_liquidez = saldo_bs / deuda_bs_equiv if deuda_bs_equiv > 0 else float('inf')
+    
+    # Operaciones por cambista
+    deuda_por_cambista = {}
+    operaciones = OperacionCambista.query.all()
+    for op in operaciones:
+        if op.cambista.codigo not in deuda_por_cambista:
+            deuda_por_cambista[op.cambista.codigo] = {
+                'nombre': op.cambista.nombre,
+                'deuda_ars': 0,
+                'bs_entregado': 0,
+                'operaciones': 0,
+                'limite': op.cambista.limite_credito
+            }
+        deuda_por_cambista[op.cambista.codigo]['deuda_ars'] += op.ars_recibidos
+        deuda_por_cambista[op.cambista.codigo]['bs_entregado'] += op.bs_entregados
+        deuda_por_cambista[op.cambista.codigo]['operaciones'] += 1
+    
+    # Calcular TC promedio por cambista
+    for cambista in deuda_por_cambista.values():
+        if cambista['bs_entregado'] > 0:
+            cambista['tc_promedio'] = cambista['deuda_ars'] / cambista['bs_entregado']
+            cambista['deuda_bs_equiv'] = cambista['deuda_ars'] / cambista['tc_promedio']
+        else:
+            cambista['tc_promedio'] = 0
+            cambista['deuda_bs_equiv'] = 0
+    
+    return jsonify({
+        'saldo_bs': saldo_bs,
+        'deuda_total_ars': total_ars_deuda,
+        'deuda_bs_equivalente': deuda_bs_equiv,
+        'tc_promedio': tc_promedio,
+        'ratio_liquidez': ratio_liquidez if ratio_liquidez != float('inf') else 'N/A',
+        'deuda_por_cambista': deuda_por_cambista,
+        'operaciones_hoy': db.session.query(OperacionCliente).filter(
+            OperacionCliente.fecha >= datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        ).count() + db.session.query(OperacionCambista).filter(
+            OperacionCambista.fecha >= datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        ).count()
+    }), 200
+
+
+# ===== REPORTES =====
+
+@app.route('/api/reportes/pdf', methods=['GET'])
+@login_required
+def generar_reporte_pdf():
+    """Generar reporte PDF"""
+    fecha_desde = request.args.get('desde', '')
+    fecha_hasta = request.args.get('hasta', '')
+    
+    # Crear PDF
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=letter,
+                           rightMargin=72, leftMargin=72,
+                           topMargin=72, bottomMargin=18)
+    elements = []
+    styles = getSampleStyleSheet()
+    
+    # Título
+    title_style = ParagraphStyle(
+        'CustomTitle',
+        parent=styles['Heading1'],
+        fontSize=24,
+        textColor=colors.HexColor('#667eea'),
+        spaceAfter=30,
+        alignment=1
+    )
+    elements.append(Paragraph("REPORTE DE OPERACIONES", title_style))
+    elements.append(Paragraph(f"Generado: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}", styles['Normal']))
+    elements.append(Spacer(1, 0.3*inch))
+    
+    # Estadísticas
+    stats = requests.get('http://localhost:5000/api/estadisticas', 
+                        cookies={'session': session.get('session', '')}).json()
+    
+    stats_text = f"""
+    <b>Saldo Banco (BS):</b> {stats['saldo_bs']:,.2f}<br/>
+    <b>Deuda Total (ARS):</b> {stats['deuda_total_ars']:,.2f}<br/>
+    <b>TC Promedio:</b> {stats['tc_promedio']:.4f}<br/>
+    <b>Ratio Liquidez:</b> {stats['ratio_liquidez']}<br/>
+    """
+    elements.append(Paragraph(stats_text, styles['Normal']))
+    elements.append(Spacer(1, 0.3*inch))
+    
+    # Tabla de operaciones con clientes
+    operaciones = OperacionCliente.query.all()
+    if operaciones:
+        elements.append(Paragraph("OPERACIONES CON CLIENTES", styles['Heading2']))
+        data = [['Fecha', 'Cliente', 'BS', 'TC', 'ARS', 'Operador']]
+        for op in operaciones:
+            data.append([
+                op.fecha.strftime('%Y-%m-%d'),
+                op.cliente.nombre,
+                f"{op.bs_entregados:,.2f}",
+                f"{op.tc_comprador:.4f}",
+                f"{op.ars_calculados:,.2f}",
+                op.usuario.nombre
+            ])
+        
+        table = Table(data)
+        table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#667eea')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, 0), 10),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black)
+        ]))
+        elements.append(table)
+        elements.append(PageBreak())
+    
+    # Tabla de operaciones con cambistas
+    operaciones = OperacionCambista.query.all()
+    if operaciones:
+        elements.append(Paragraph("OPERACIONES CON CAMBISTAS", styles['Heading2']))
+        data = [['Fecha', 'Cambista', 'BS', 'TC', 'ARS', 'Operador']]
+        for op in operaciones:
+            data.append([
+                op.fecha.strftime('%Y-%m-%d'),
+                op.cambista.nombre,
+                f"{op.bs_entregados:,.2f}",
+                f"{op.tc_vendedor:.4f}",
+                f"{op.ars_recibidos:,.2f}",
+                op.usuario.nombre
+            ])
+        
+        table = Table(data)
+        table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#667eea')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, 0), 10),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+            ('GRID', (0, 0), (-1, -1), 1, colors.black)
+        ]))
+        elements.append(table)
+    
+    doc.build(elements)
+    buffer.seek(0)
+    
+    return send_file(buffer, mimetype='application/pdf', 
+                    as_attachment=True, download_name='reporte.pdf')
+
+
+@app.route('/api/backup', methods=['GET'])
+@operador_required
+def crear_backup():
+    """Crear backup de base de datos"""
+    import shutil
+    from datetime import datetime
+    
+    usuario_id = session['usuario_id']
+    timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+    backup_name = f'backup_{timestamp}.db'
+    
+    shutil.copy('cambio_divisas.db', backup_name)
+    
+    registrar_auditoria(usuario_id, 'BACKUP', 'database', None, f"Backup creado: {backup_name}")
+    
+    return send_file(backup_name, as_attachment=True)
+
+
+# ===== PÁGINA PRINCIPAL =====
+
+@app.route('/')
+def index():
+    """Servir página principal"""
+    if 'usuario_id' not in session:
+        return render_template('login.html')
+    return render_template('app.html')
+
+
+# ===== INICIALIZACIÓN =====
+
+def init_db():
+    """Inicializar base de datos con datos de prueba"""
+    with app.app_context():
+        db.create_all()
+        
+        # Crear usuarios de prueba si no existen
+        if not Usuario.query.filter_by(username='operador').first():
+            op = Usuario(username='operador', email='op@empresa.com', nombre='Operador 1', rol='operador')
+            op.set_password('operador123')
+            db.session.add(op)
+        
+        if not Usuario.query.filter_by(username='lector').first():
+            lec = Usuario(username='lector', email='lec@empresa.com', nombre='Lector 1', rol='lector')
+            lec.set_password('lector123')
+            db.session.add(lec)
+        
+        # Crear clientes de prueba
+        if not Cliente.query.filter_by(codigo='CLI001').first():
+            clientes = [
+                Cliente(codigo='CLI001', nombre='Cliente A', contacto='+591 9 1234567'),
+                Cliente(codigo='CLI002', nombre='Cliente B', contacto='+591 9 7654321'),
+                Cliente(codigo='CLI003', nombre='Cliente C', contacto='+591 9 5555555'),
+            ]
+            db.session.add_all(clientes)
+        
+        # Crear cambistas de prueba
+        if not Cambista.query.filter_by(codigo='CAM001').first():
+            cambistas = [
+                Cambista(codigo='CAM001', nombre='Casa de Cambio A', contacto='María', limite_credito=500000),
+                Cambista(codigo='CAM002', nombre='Casa de Cambio B', contacto='Juan', limite_credito=750000),
+                Cambista(codigo='CAM003', nombre='Casa de Cambio C', contacto='Rosa', limite_credito=600000),
+            ]
+            db.session.add_all(cambistas)
+        
+        db.session.commit()
+        print("✓ Base de datos inicializada")
+
+
+if __name__ == '__main__':
+    init_db()
+    app.run(debug=False, host='127.0.0.1', port=5000)
